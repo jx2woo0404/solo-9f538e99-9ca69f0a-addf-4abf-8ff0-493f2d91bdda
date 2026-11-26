@@ -14,6 +14,8 @@
   .state-basic { color: #8a5a00; font-weight: 600; }
   .state-upgrading { color: #a33; font-weight: 600; }
   .state-fast { color: #1a7f37; font-weight: 600; }
+  .state-sealing { color: #a33; font-weight: 600; }
+  .state-sealed { color: #4a3d8f; font-weight: 600; }
   form.inline { display: inline; }
   input[type=number], input[type=file] { font-size: 13px; }
   button { font-size: 13px; padding: 3px 10px; cursor: pointer; }
@@ -23,12 +25,15 @@
   .ok { color: #1a7f37; } .err { color: #b42318; }
   .panel { border: 1px solid #c9d2dc; border-radius: 8px; padding: 14px; margin-bottom: 16px; }
   label { font-size: 13px; margin-right: 8px; }
+  .seal-segs { margin: 6px 0; }
+  .seal-segs .seg { display: inline-block; margin: 0 8px 4px 0; }
 </style>
 </head>
 <body>
 <h1>gzip 旧日志归档 — 字节偏移取数</h1>
 <p class="muted">区间读取每次最多 {{ max_range }} 字节（64 KiB）；快速模式下实际解压不超过
-{{ max_decompress }} 字节（256 KiB）。原 gzip 不占新增文件配额。</p>
+{{ max_decompress }} 字节（256 KiB）。原 gzip 不占新增文件配额。封存的日志凭日志号与偏移继续取数，
+封存前已开始的下载可读完；封存后整件/全文下载提示已封存。</p>
 
 <div class="panel">
   <h2 style="margin-top:0">1. 上传标准 gzip（自动分配日志号）</h2>
@@ -44,7 +49,7 @@
   <table>
     <thead><tr>
       <th>日志号</th><th>文件名</th><th>状态</th><th>解压后大小</th>
-      <th>新增文件上限</th><th>实际峰值 / 当前占用</th><th>操作</th>
+      <th>新增文件上限</th><th>实际峰值 / 当前占用</th><th>留存区间</th><th>操作</th>
     </tr></thead>
     <tbody>
     {% for log in logs %}
@@ -54,31 +59,69 @@
       <td class="state-{{ log.state }}">{{ log.state }}</td>
       <td>{{ log.uncompressed_size }} B</td>
       <td>{{ log.cap_bytes if log.cap_bytes is not none else '—' }}</td>
-      <td class="peak-cell">峰值 {{ log.peak_bytes }} B / 当前 {{ log.current_artifact_bytes }} B</td>
+      <td class="peak-cell">峰值 {{ log.peak_bytes }} B / 当前 {{ log.current_artifact_bytes }} B
+        {% if log.state == 'sealed' %}<div class="muted">实际占用 {{ log.actual_artifact_bytes }} B，
+        准备解压 {{ log.prep_decompressed_bytes }} B</div>{% endif %}</td>
+      <td class="muted">
+        {% if log.state == 'sealed' and log.sealed_plan and log.sealed_plan.segments %}
+          {{ log.sealed_plan.segments | length }} 段（{{ log.sealed_plan.strategy }}）：
+          {% for s in log.sealed_plan.segments %}[{{ s[0] }}, {{ s[1] }}) {% endfor %}
+        {% else %}—{% endif %}
+      </td>
       <td>
-        <a href="/logs/{{ log.id }}/download"><button type="button">整件下载</button></a>
-        <a href="/logs/{{ log.id }}/content"><button type="button">解压全文</button></a>
+        {% if log.state == 'sealed' %}
+          <span class="muted">整件下载/解压全文已封存</span>
+        {% else %}
+          <a href="/logs/{{ log.id }}/download"><button type="button">整件下载</button></a>
+          <a href="/logs/{{ log.id }}/content"><button type="button">解压全文</button></a>
+        {% endif %}
       </td>
     </tr>
-    <tr class="tools-row"><td colspan="7">
+    <tr class="tools-row"><td colspan="8">
       <form class="inline range-form" data-id="{{ log.id }}">
         <strong>区间读取：</strong>
         <label>起点 <input type="number" name="start" min="0" value="0" required></label>
         <label>长度 <input type="number" name="length" min="1" max="{{ max_range }}" value="4096" required></label>
         <button type="submit">取原始字节</button>
       </form>
+      {% if log.state in ('basic', 'fast') %}
       &nbsp;|&nbsp;
       <form class="inline upgrade-form" data-id="{{ log.id }}">
-        <strong>开启快速取数：</strong>
+        <strong>{{ '重新升级' if log.state == 'fast' else '开启快速取数' }}：</strong>
         <label>新增文件上限(B) <input type="number" name="cap_bytes" min="1" value="1048576" required></label>
         <label>故障注入：写失败阈值(B) <input type="number" name="fail_after_bytes" min="0" placeholder="可选"></label>
         <label>重启阈值(B) <input type="number" name="crash_after_bytes" min="0" placeholder="可选"></label>
         <button type="submit">升级</button>
       </form>
+      {% endif %}
+      {% if log.state in ('fast', 'sealing') %}
+      <div class="seal-box" style="margin-top:10px">
+        <form class="seal-form" data-id="{{ log.id }}">
+          <strong>封存（最多 {{ max_segments }} 段，可重叠）：</strong>
+          <div class="muted">按解压后的起点/长度填写，留空的段忽略。封存须先开启快速取数。</div>
+          <div class="seal-segs">
+            {% for i in range(max_segments) %}
+            <span class="seg">
+              <input type="number" name="s_start_{{ i }}" min="0" placeholder="起点" style="width:110px">
+              <input type="number" name="s_len_{{ i }}" min="1" placeholder="长度" style="width:110px">
+            </span>
+            {% endfor %}
+          </div>
+          <label>留存文件字节数上限(B) <input type="number" name="cap_bytes" min="1" value="1048576" required></label>
+          <label>准备解压量上限(B) <input type="number" name="prep_cap_bytes" min="0" value="0" required></label>
+          <label>策略 <select name="strategy">
+            {% for s in strategies %}<option value="{{ s }}">{{ s }}</option>{% endfor %}
+          </select></label>
+          <label>故障注入：写失败阈值(B) <input type="number" name="fail_after_bytes" min="0" placeholder="可选"></label>
+          <label>重启阈值(B) <input type="number" name="crash_after_bytes" min="0" placeholder="可选"></label>
+          <button type="submit">封存</button>
+        </form>
+      </div>
+      {% endif %}
       <div id="msg-{{ log.id }}" class="msg"></div>
     </td></tr>
     {% else %}
-    <tr><td colspan="7" class="muted">暂无日志</td></tr>
+    <tr><td colspan="8" class="muted">暂无日志</td></tr>
     {% endfor %}
     </tbody>
   </table>
@@ -156,6 +199,46 @@ document.querySelectorAll(".upgrade-form").forEach((form) => {
     } else {
       setMsg("msg-" + id, "升级未生效（" + j.error + "）：" + j.message +
         "；当前状态 " + (j.state || "?") + "，仍可凭原编号取数", false);
+      setTimeout(() => location.reload(), 1500);
+    }
+  });
+});
+document.querySelectorAll(".seal-form").forEach((form) => {
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const id = form.dataset.id;
+    const fd = new FormData(form);
+    const segments = [];
+    for (let i = 0; i < {{ max_segments }}; i++) {
+      const s = fd.get("s_start_" + i);
+      const n = fd.get("s_len_" + i);
+      if (s === null || n === null || s === "" || n === "") continue;
+      segments.push({ start: Number(s), length: Number(n) });
+    }
+    const body = {
+      segments,
+      cap_bytes: Number(fd.get("cap_bytes")),
+      prep_cap_bytes: Number(fd.get("prep_cap_bytes")),
+      strategy: fd.get("strategy") || "auto",
+    };
+    for (const k of ["fail_after_bytes", "crash_after_bytes"]) {
+      const v = fd.get(k);
+      if (v !== null && v !== "") body[k] = Number(v);
+    }
+    const r = await fetch(`/logs/${id}/seal`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const j = await r.json();
+    if (r.ok) {
+      setMsg("msg-" + id,
+        `已封存（${j.strategy}）：实际占用 ${j.actual_bytes} B / 上限 ${j.cap_bytes} B，` +
+        `准备解压 ${j.prep_decompressed} B / 上限 ${j.prep_cap_bytes} B`, true);
+      setTimeout(() => location.reload(), 1000);
+    } else {
+      setMsg("msg-" + id, "封存未生效（" + (j.error || r.status) + "）：" +
+        j.message + "；当前状态 " + (j.state || "?") + "，仍可凭原编号取数", false);
       setTimeout(() => location.reload(), 1500);
     }
   });
